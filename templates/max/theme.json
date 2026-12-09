@@ -1,0 +1,18 @@
+{
+  "name": "max",
+  "version": "1.0.0",
+  "requires": ">=1.0 <2.0",
+  "entry": "layout.php",
+  "title": "Max 资源社区主题",
+  "author": "LiteBBS",
+  "pagination": { "home": 20, "category": 20, "topic": 20 },
+  "settings": {
+    "hero_title": { "type": "text", "label": "首页主标题", "default": "发现资源，连接同好", "max": 60 },
+    "hero_text": { "type": "textarea", "label": "首页副标题", "default": "精选教程、素材与工具，支持在线购买、会员权益与高速下载。", "max": 200 },
+    "show_sidebar": { "type": "checkbox", "label": "显示侧栏", "default": true }
+  },
+  "assets": [
+    { "path": "theme.css", "pages": ["all"] },
+    { "path": "theme.js", "pages": ["all"] }
+  ]
+}

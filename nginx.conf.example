@@ -1,0 +1,213 @@
+# These directives belong in Nginx's http block, before the server block.
+fastcgi_cache_path /var/cache/nginx/litebbs-html levels=1:2 keys_zone=litebbs_html:64m inactive=10m max_size=1g use_temp_path=off;
+fastcgi_cache_path /var/cache/nginx/litebbs-assets levels=1:2 keys_zone=litebbs_assets:16m inactive=1h max_size=512m use_temp_path=off;
+# HTML caching honors the application's Cache-Control. The app validates
+# conditional requests against the actual HTML representation.
+# Assets use a separate zone so long-lived immutable files cannot evict HTML keys.
+map $request_method $litebbs_skip_method {
+    default 1;
+    GET 0;
+    HEAD 0;
+}
+map $http_cookie $litebbs_skip_cookie {
+    default 0;
+    ~*(?:^|;\s*)(?:__Host-lbbs|lbbs)= 1;
+}
+map "$litebbs_skip_method:$litebbs_skip_cookie" $litebbs_skip_page_cache {
+    default 1;
+    "0:0" 0;
+}
+map $arg_v $litebbs_skip_asset_cache {
+    default 0;
+    "" 1;
+}
+
+# Keep FastCGI connections open between requests. Without an upstream keepalive
+# pool every dynamic request pays a fresh socket connect to PHP-FPM.
+upstream litebbs_php {
+    server unix:/run/php/php8.2-fpm.sock;
+    # This is per Nginx worker. Keep their combined idle connections well
+    # below PHP-FPM pm.max_children, or FPM workers may wait on idle sockets.
+    keepalive 2;
+    keepalive_requests 500;
+    keepalive_timeout 5s;
+}
+
+# Copy this server block into your Nginx site configuration. Update the
+# server_name, root, and upstream litebbs_php server values for the deployment environment.
+server {
+    listen 80;
+    listen [::]:80;
+    server_name example.com;
+
+    root /home/code/ww;
+    index index.php;
+    charset utf-8;
+
+    sendfile on;
+    tcp_nopush on;
+    keepalive_timeout 30;
+    fastcgi_keep_conn on;
+
+    # Cache filesystem lookups for static resources and rejected private paths.
+    open_file_cache max=2000 inactive=30s;
+    open_file_cache_valid 30s;
+    open_file_cache_min_uses 2;
+    open_file_cache_errors on;
+
+    # Compress text responses once at the edge instead of spending PHP time.
+    gzip on;
+    gzip_comp_level 5;
+    gzip_min_length 1024;
+    gzip_vary on;
+    gzip_types text/plain text/css application/javascript application/json application/xml image/svg+xml;
+
+    # Core assets are immutable when their version query changes.
+    location ~ ^/assets/(?:css|js)/[A-Za-z0-9][A-Za-z0-9._-]*\.(?:css|js)$ {
+        try_files $uri =404;
+        expires 1y;
+        add_header Cache-Control "public, immutable";
+        access_log off;
+    }
+
+    location = /assets/index.svg {
+        try_files $uri =404;
+        expires 1y;
+        add_header Cache-Control "public, immutable";
+        access_log off;
+    }
+
+    # Versioned extension assets are validated once by LiteBBS, then served
+    # from Nginx shared memory/disk cache without starting PHP-FPM again.
+    # IMPORTANT: never add alias/root or static "?v=" locations for
+    # /theme-assets/ or /plugin-assets/ — both must reach index.php so the
+    # theme.json / plugin.json manifests are enforced. Static rules for these
+    # paths are what cause versioned plugin CSS/JS to return 404.
+    location ~ ^/(?:theme-assets/[a-z][a-z0-9_-]{1,31}/[A-Za-z0-9][A-Za-z0-9._-]*\.(?:css|js)|plugin-assets/[a-z][a-z0-9_-]{1,31}/[A-Za-z0-9_-]+(?:/[A-Za-z0-9._-]+)*\.(?:css|js))$ {
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME $document_root/index.php;
+        fastcgi_param SCRIPT_NAME /index.php;
+        fastcgi_pass litebbs_php;
+        fastcgi_cache litebbs_assets;
+        fastcgi_cache_key "$scheme$request_method$host$request_uri";
+        fastcgi_cache_methods GET HEAD;
+        fastcgi_cache_bypass $litebbs_skip_asset_cache;
+        fastcgi_no_cache $litebbs_skip_asset_cache;
+        fastcgi_cache_valid 200 1y;
+        fastcgi_cache_lock on;
+        fastcgi_cache_lock_timeout 3s;
+        fastcgi_cache_use_stale updating error timeout invalid_header http_500 http_503;
+        add_header X-LiteBBS-Cache $upstream_cache_status always;
+        access_log off;
+    }
+
+    location ~ ^/plugin-assets/_common/assets\.(?:css|js)$ {
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME $document_root/index.php;
+        fastcgi_param SCRIPT_NAME /index.php;
+        fastcgi_pass litebbs_php;
+        fastcgi_cache litebbs_assets;
+        fastcgi_cache_key "$scheme$request_method$host$request_uri";
+        fastcgi_cache_methods GET HEAD;
+        fastcgi_cache_bypass $litebbs_skip_asset_cache;
+        fastcgi_no_cache $litebbs_skip_asset_cache;
+        fastcgi_cache_valid 200 1y;
+        fastcgi_cache_lock on;
+        fastcgi_cache_use_stale updating error timeout invalid_header http_500 http_503;
+        add_header X-LiteBBS-Cache $upstream_cache_status always;
+        access_log off;
+    }
+
+    # Theme images are the only files served directly from templates.
+    location ~ ^/templates/[a-z][a-z0-9_-]{1,31}/assets/[A-Za-z0-9][A-Za-z0-9._-]*\.(?:png|jpe?g|gif|webp|svg)$ {
+        try_files $uri =404;
+        expires 1h;
+        add_header Cache-Control "public";
+    }
+
+    # Keep theme PHP, manifests, CSS, and JavaScript private. CSS and JS are
+    # served by the application's /theme-assets route after manifest checks.
+    location ~ ^/templates/ {
+        return 404;
+    }
+
+    # Application internals and stored uploads must only be accessed through
+    # their application routes, such as /avatar and /plugin-assets.
+    location ~ ^/(?:app|database|cache|logs|uploads|plugins|scripts|market-packages|share-packages)(?:/|$) {
+        return 404;
+    }
+
+    # Required when LITEBBS_X_ACCEL_REDIRECT=1. These locations are internal,
+    # so clients cannot bypass application authorization.
+    location /__litebbs-uploads/avatars/ {
+        internal;
+        alias /home/code/ww/uploads/avatars/;
+    }
+
+    location /__litebbs-uploads/plugin-zip/ {
+        internal;
+        alias /home/code/ww/uploads/plugin-zip/;
+    }
+
+    location /__litebbs-market-packages/ {
+        internal;
+        alias /home/code/ww/market-packages/;
+    }
+
+    location ~ ^/(?:\.git|\.svn)(?:/|$) {
+        return 404;
+    }
+
+    location ~* /(?:\.|.*\.(?:sql|tmp|md|ps1|sh|ini|bak|old|orig|swp|zip|tar|gz|tgz|rar|7z))$ {
+        return 404;
+    }
+
+    # The installer remains a direct PHP entry point before installation.
+    location = /install.php {
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+        fastcgi_param SCRIPT_NAME $fastcgi_script_name;
+        # Forward the optional installer Basic credentials to PHP.
+        fastcgi_param HTTP_AUTHORIZATION $http_authorization;
+        fastcgi_pass litebbs_php;
+    }
+
+    # All application routes, including /theme-assets and /plugin-assets,
+    # are dispatched through the front controller.
+    location / {
+        try_files $uri $uri/ /index.php?$query_string;
+    }
+
+    location = /index.php {
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+        fastcgi_param SCRIPT_NAME $fastcgi_script_name;
+        fastcgi_connect_timeout 2s;
+        fastcgi_read_timeout 30s;
+        fastcgi_buffering on;
+        fastcgi_buffers 8 16k;
+        fastcgi_buffer_size 32k;
+        # 120s cache for anonymous HTML, matching the app's page_cache_browser_ttl();
+        # logged-in requests bypass via the lbbs/__Host-lbbs cookie map and the app's
+        # private, no-store header. Stale responses are served while a background
+        # refresh updates an existing cached response. A cold cache still waits
+        # for generation and may return BUSY/503; measure that case separately.
+        fastcgi_cache litebbs_html;
+        fastcgi_cache_key "$scheme$request_method$host$request_uri";
+        fastcgi_cache_methods GET HEAD;
+        fastcgi_cache_bypass $litebbs_skip_page_cache;
+        fastcgi_no_cache $litebbs_skip_page_cache;
+        fastcgi_cache_valid 200 120s;
+        fastcgi_cache_lock on;
+        fastcgi_cache_lock_timeout 1s;
+        fastcgi_cache_background_update on;
+        fastcgi_cache_use_stale updating error timeout invalid_header http_500 http_503;
+        add_header X-LiteBBS-Cache $upstream_cache_status always;
+        fastcgi_pass litebbs_php;
+    }
+
+    # Do not execute PHP files other than the two explicit entry points.
+    location ~ \.php$ {
+        return 404;
+    }
+}
